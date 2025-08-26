@@ -1,0 +1,217 @@
+import cv2
+import mediapipe as mp
+import numpy as np
+from mido import Message, open_output, get_output_names
+import threading
+import time
+
+# CONFIG
+config = {
+    "min_body_area": 15000,
+    "area_range": [300000, 1600000],
+    "detection_threshold": 0.5,
+    "show_debug": True,
+    "stability_frames": 15,
+    "area_smoothing": 0.8,
+    "min_confidence": 0.3,
+    "fade_speed": 0.98,
+    "maldetection_tolerance": 5,
+    "freeze_on_loss": True,
+    "min_fade_threshold": 30,
+    "marker_hold_frames": 10  # grace period for missing marker
+}
+
+marker_to_cc = {
+    0: 7,
+    1: 10,
+    2: 74,
+    3: 91,
+    4: 93
+}
+
+# ArUco setup
+aruco_dict = cv2.aruco.getPredefinedDictionary(cv2.aruco.DICT_4X4_50)
+aruco_params = cv2.aruco.DetectorParameters()
+
+# MediaPipe segmentation
+mp_selfie_segmentation = mp.solutions.selfie_segmentation
+segmentation = mp_selfie_segmentation.SelfieSegmentation(model_selection=0)
+
+# MIDI setup
+midi_port_name = next((p for p in get_output_names() if "IAC" in p or "Bus" in p), get_output_names()[0])
+midi_out = open_output(midi_port_name)
+print(f"✅ Connected to MIDI Port: {midi_port_name}")
+
+midi_values = {cc: 0 for cc in marker_to_cc.values()}
+target_midi_values = {cc: 0 for cc in marker_to_cc.values()}
+last_seen_frame = {cc: -999 for cc in marker_to_cc.values()}
+smoothed_areas = {cc: 0 for cc in marker_to_cc.values()}  # ✅ for area smoothing
+lock = threading.Lock()
+
+# Camera
+cap = cv2.VideoCapture(0)
+cap.set(cv2.CAP_PROP_FRAME_WIDTH, 1080)
+cap.set(cv2.CAP_PROP_FRAME_HEIGHT, 720)
+
+# Calibration
+calibrating = False
+calibration_samples = []
+calibration_duration = 10
+calibration_start_time = 0
+calibration_percentiles = True
+frame_count = 0
+
+# MIDI thread
+def midi_sender_thread():
+    while True:
+        with lock:
+            for cc, target in target_midi_values.items():
+                current = midi_values[cc]
+                if current != target:
+                    step = max(1, abs(target - current) // 10)
+                    midi_values[cc] = current + step if target > current else current - step
+                    msg = Message('control_change', channel=0, control=cc, value=midi_values[cc])
+                    midi_out.send(msg)
+                    print(f"📤 MIDI CC {cc} = {midi_values[cc]}")
+        time.sleep(0.05)
+
+threading.Thread(target=midi_sender_thread, daemon=True).start()
+
+def map_to_midi(value, min_input, max_input):
+    value = max(min_input, min(max_input, value))
+    normalized = (value - min_input) / (max_input - min_input)
+    curved = normalized ** 0.7
+    return int(curved * 127)
+
+# MAIN LOOP
+try:
+    while True:
+        ret, frame = cap.read()
+        if not ret:
+            continue
+
+        frame_count += 1
+        display = frame.copy()
+        frame_rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
+        results = segmentation.process(frame_rgb)
+        if results.segmentation_mask is None:
+            continue
+
+        # ✅ Segmentation quality check
+        if np.sum(results.segmentation_mask > config["detection_threshold"]) < 1000:
+            continue
+
+        # ArUco detection
+        gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
+        corners, ids, _ = cv2.aruco.detectMarkers(gray, aruco_dict, parameters=aruco_params)
+        marker_centers = {}
+        if ids is not None:
+            for corner, marker_id in zip(corners, ids.flatten()):
+                center = np.mean(corner[0], axis=0).astype(int)
+                marker_centers[marker_id] = (center[0], center[1])
+            cv2.aruco.drawDetectedMarkers(display, corners)
+
+        # Body segmentation
+        mask = (results.segmentation_mask > config["detection_threshold"]).astype(np.uint8)
+        contours, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+
+        detections = []
+        for contour in contours:
+            if cv2.contourArea(contour) > config["min_body_area"]:
+                x, y, w, h = cv2.boundingRect(contour)
+                detections.append((x, y, w, h))
+
+        used_markers = set()
+
+        for (x, y, w, h) in detections:
+            area = w * h
+            bbox_center = (x + w / 2, y + h / 2)
+
+            # Calibration logic
+            if calibrating:
+                calibration_samples.append(area)
+                if time.time() - calibration_start_time > calibration_duration:
+                    calibrating = False
+                    if len(calibration_samples) > 10:
+                        samples = sorted(calibration_samples)
+                        if calibration_percentiles:
+                            config["area_range"][0] = samples[len(samples) // 20]
+                            config["area_range"][1] = samples[19 * len(samples) // 20]
+                        else:
+                            config["area_range"] = [min(samples), max(samples)]
+                        print(f"✅ Calibration complete with {len(calibration_samples)} samples")
+                        print(f"📏 Area range: {int(config['area_range'][0])} → {int(config['area_range'][1])}")
+                    else:
+                        print("❌ Not enough samples. Calibration failed.")
+
+            # Check markers in bbox
+            valid_markers = [(mid, pos) for mid, pos in marker_centers.items()
+                             if mid in marker_to_cc and x <= pos[0] <= x + w and y <= pos[1] <= y + h]
+
+            if valid_markers:
+                best_marker_id, _ = min(valid_markers, key=lambda m: np.linalg.norm(np.array(m[1]) - np.array(bbox_center)))
+                cc = marker_to_cc[best_marker_id]
+
+                # ✅ Apply area smoothing
+                smoothed_areas[cc] = (
+                    config["area_smoothing"] * smoothed_areas[cc] +
+                    (1 - config["area_smoothing"]) * area
+                )
+                smoothed_area = smoothed_areas[cc]
+
+                midi_val = map_to_midi(smoothed_area, config["area_range"][0], config["area_range"][1])
+
+                with lock:
+                    target_midi_values[cc] = midi_val
+                    last_seen_frame[cc] = frame_count
+                used_markers.add(best_marker_id)
+                cv2.rectangle(display, (x, y), (x + w, y + h), (255, 0, 0), 3)
+                cv2.putText(display, f"CC {cc} = {midi_val}", (x + 5, y - 10), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (255, 0, 0), 2)
+            else:
+                cv2.rectangle(display, (x, y), (x + w, y + h), (150, 150, 150), 2)
+                cv2.putText(display, "No marker", (x + 5, y - 10), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (180, 180, 180), 1)
+
+        # ✅ Smooth fade on lost markers
+        for marker_id, cc in marker_to_cc.items():
+            if marker_id not in used_markers:
+                if frame_count - last_seen_frame[cc] > config["marker_hold_frames"]:
+                    with lock:
+                        if target_midi_values[cc] > config["min_fade_threshold"]:
+                            target_midi_values[cc] = int(target_midi_values[cc] * config["fade_speed"])
+                        else:
+                            target_midi_values[cc] = 0
+
+        # Calibration overlay
+        if calibrating:
+            elapsed = time.time() - calibration_start_time
+            remaining = calibration_duration - elapsed
+            bar_width = int((elapsed / calibration_duration) * 200)
+            cv2.putText(display, f"CALIBRATING: {remaining:.1f}s", (10, 30), cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0, 255, 255), 2)
+            cv2.rectangle(display, (10, 40), (10 + bar_width, 55), (0, 255, 255), -1)
+            cv2.rectangle(display, (10, 40), (210, 55), (255, 255, 255), 1)
+
+        cv2.imshow("ArUco MIDI Controller", display)
+
+        key = cv2.waitKey(1) & 0xFF
+        if key == 27:
+            break
+        elif key == ord('c'):
+            if not calibrating:
+                calibration_samples.clear()
+                calibration_start_time = time.time()
+                calibrating = True
+                print("🎯 Calibration started — move through full range")
+        elif key == ord('p'):
+            calibration_percentiles = not calibration_percentiles
+            print(f"Calibration mode: {'Percentile' if calibration_percentiles else 'Min/Max'}")
+        elif key == ord('v'):
+            config["show_debug"] = not config["show_debug"]
+
+except KeyboardInterrupt:
+    print("🔴 Interrupted.")
+
+finally:
+    cap.release()
+    cv2.destroyAllWindows()
+    midi_out.close()
+    print("✅ Shutdown complete.")
